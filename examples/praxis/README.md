@@ -28,6 +28,15 @@ python examples/praxis/select_droid_episodes.py --repo-id lerobot/droid_1.0.1 --
     --out droid_episodes.json
 ```
 
+[`joints_to_degrees.py`](joints_to_degrees.py) copies the dataset of a six-joint follower recorded
+in -100..100 units over a full motor turn (an OMX with `use_degrees=false`) with its arm joints in
+degrees, which the so101 rig reads (one unit is 1.8 degrees; see "Fine-tune the SO-100 / SO-101
+checkpoint" in the guide):
+
+```bash
+python examples/praxis/joints_to_degrees.py --root /path/to/dataset --out /path/to/dataset_deg
+```
+
 [`merge_praxis_adapter.py`](merge_praxis_adapter.py) folds a LoRA adapter trained with
 `lerobot-train --peft.*` into the weights and writes a plain policy directory:
 

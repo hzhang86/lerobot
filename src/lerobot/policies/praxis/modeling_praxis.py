@@ -64,7 +64,13 @@ from lerobot.utils.device_utils import resolve_safetensors_device
 from lerobot.utils.import_utils import require_package
 
 from ..chunk import ChunkPolicySpec
-from .configuration_praxis import PRAXIS_ACTION_DIM, PRAXIS_POSE_DIM, SO101_JOINT_DIM, PraxisConfig
+from .configuration_praxis import (
+    PRAXIS_ACTION_DIM,
+    PRAXIS_POSE_DIM,
+    SO101_JOINT_DIM,
+    SO101_JOINT_NAMES,
+    PraxisConfig,
+)
 from .praxis_core import bimanual, layers as praxis_layers, so101
 from .praxis_core.action_expert import FLEX_DYNAMIC_KERNEL_OPTIONS
 from .praxis_core.backbone import _TeacherForcingMaskCache
@@ -392,13 +398,18 @@ def _pose8_rows(rows: Tensor) -> np.ndarray:
     return droid_pose8(values[:, :6], values[:, 6])
 
 
-def _frames_uint8_thwc(frames: Tensor) -> np.ndarray:
-    """Convert a LeRobot frame stack ``(T, 3, H, W)`` (float in [0, 1] or uint8) to ``(T, H, W, 3)`` uint8."""
+def _frames_uint8_tchw(frames: Tensor) -> Tensor:
+    """Convert a LeRobot frame stack ``(T, 3, H, W)`` (float in [0, 1] or uint8) to uint8 on the CPU."""
     if frames.ndim != 4:
         raise ValueError(f"expected a frame stack (T, 3, H, W), got {tuple(frames.shape)}")
     if frames.dtype != torch.uint8:
         frames = (frames.float() * 255.0).round().clamp_(0, 255).to(torch.uint8)
-    return frames.permute(0, 2, 3, 1).contiguous().cpu().numpy()
+    return frames.cpu()
+
+
+def _frames_uint8_thwc(frames: Tensor) -> np.ndarray:
+    """Convert a LeRobot frame stack ``(T, 3, H, W)`` (float in [0, 1] or uint8) to ``(T, H, W, 3)`` uint8."""
+    return _frames_uint8_tchw(frames).permute(0, 2, 3, 1).contiguous().numpy()
 
 
 class _TrainCounter(torch.nn.Module):
@@ -877,11 +888,12 @@ class PraxisPolicy(PreTrainedPolicy):
     def forward(self, batch: dict[str, Tensor]) -> tuple[Tensor, dict | None]:
         """Return the fine-tuning loss of a batch of training windows and the objective's metrics.
 
-        Each sample of the batch is one praxis training window: `window_frames` (93) consecutive
-        frames of both cameras, the observed flange pose and the commanded pose of every frame,
-        and the task string. `observation_delta_indices` and `action_delta_indices` make
-        `LeRobotDataset` deliver them (`(batch, 93, ...)`), and `drop_n_last_frames` keeps the
-        windows inside the episodes.
+        Each sample of the batch is one praxis training window: `window_frames` (93) frames of
+        the cameras at the model's 15 Hz, the observed and the commanded state of every frame (the
+        flange pose and gripper on the single-arm rig, the six joints on the so101 rig), and the
+        task string. `observation_delta_indices` and `action_delta_indices` make `LeRobotDataset`
+        deliver them (`(batch, 93, ...)`, every `window_stride`-th frame of the dataset), and
+        `drop_n_last_frames` keeps the windows inside the episodes.
 
         The windows go through the praxis objective one by one (`praxis_core.train.objective`):
         the canvas tiles and the relative actions are built as the praxis data module builds
@@ -893,8 +905,9 @@ class PraxisPolicy(PreTrainedPolicy):
         advancing it.
 
         Args:
-            batch (dict[str, Tensor]): The training batch with the two camera stacks
-                `(B, 93, 3, H, W)`, `observation.state` and `action` `(B, 93, 7)`, and `task`.
+            batch (dict[str, Tensor]): The training batch with the camera stacks
+                `(B, 93, 3, H, W)`, `observation.state` and `action` `(B, 93, 7)` (`(B, 93, 6)` on
+                the so101 rig), and `task`.
 
         Returns:
             tuple[Tensor, dict | None]: The mean loss over the windows, and the mean metrics
@@ -1011,14 +1024,120 @@ class PraxisPolicy(PreTrainedPolicy):
             object.__setattr__(self, "_finetune", finetune)
         return self._finetune
 
+    def _check_training_rate(self) -> None:
+        """Refuse a dataset whose frames, taken `window_stride` apart, are not at the model's rate.
+
+        `make_policy` leaves the training dataset's metadata on the config. Without it (a policy
+        built by hand) there is nothing to check.
+        """
+        cfg = self.config
+        fps = getattr(getattr(cfg, "_runtime_dataset_meta", None), "fps", None)
+        if fps is None:
+            return
+        rate, hz = float(fps) / cfg.window_stride, cfg.control_hz
+        if abs(rate - hz) > 1e-3:
+            ticks = float(fps) / hz
+            fix = (
+                f"set --policy.window_stride={round(ticks)}"
+                if abs(ticks - round(ticks)) < 1e-3 and round(ticks) >= 1
+                else f"resample the dataset to a multiple of {hz:g} fps"
+            )
+            raise ValueError(
+                f"the dataset is {float(fps):g} fps and window_stride is {cfg.window_stride}: the training "
+                f"windows would run at {rate:g} Hz, and the model runs at {hz:g} Hz; {fix}"
+            )
+
+    @staticmethod
+    def _check_window_tensor(
+        key: str, value: Tensor, ndim: int, frames_t: int, batch: dict[str, Any]
+    ) -> None:
+        """A camera stack `(B, T, 3, H, W)` or a row stack `(B, T, D)` of a training batch: `T` frames, none padded."""
+        if value.ndim != ndim or value.shape[1] != frames_t:
+            raise ValueError(
+                f"{key}: expected (batch, {frames_t}, ...) for a training window, got {tuple(value.shape)}. "
+                "The dataset must deliver observation_delta_indices / action_delta_indices frames."
+            )
+        pad = batch.get(f"{key}_is_pad")
+        if pad is not None and bool(torch.as_tensor(pad).any()):
+            raise ValueError(f"{key}: a window crosses an episode end; sample with drop_n_last_frames")
+
+    def _so101_training_windows(self, batch: dict[str, Any]) -> list[TrainingWindow]:
+        """One training window per sample on the so101 rig: the joint-space form of the recipe.
+
+        The targets are the inverse of what the so101 session decodes at inference
+        (`praxis_core.so101`): the follower's readings become model rows (`lerobot_to_model`: joints
+        in radians, the gripper as a closure in [0, 1] with `grip_closed` / `grip_open`), the
+        commanded rows of each chunk are relative to the observed row at the chunk start
+        (`abs_to_rel`: the five joints relative, the closure absolute), and the proprio is the
+        observed row at each chunk start. The canvas is the fit rule of the rig (`canvas_clip`) over
+        one or two views; tiles of the preprocessor pass through. The praxis repository publishes
+        no joint-space trainer, so this path has no reference to be bitwise equal to.
+        """
+        cfg = self.config
+        frames_t = cfg.window_frames
+        keys = cfg.image_keys
+        cameras = [batch[key] for key in keys]
+        state, action = batch[OBS_STATE], batch[ACTION]
+        for key, value in ((OBS_STATE, state), (ACTION, action)):
+            if value.shape[-1] != SO101_JOINT_DIM:
+                raise ValueError(
+                    f"{key}: rows must have the {SO101_JOINT_DIM} joints {SO101_JOINT_NAMES}, "
+                    f"got {tuple(value.shape)}"
+                )
+            self._check_window_tensor(key, value, 3, frames_t, batch)
+        for key, value in zip(keys, cameras, strict=True):
+            self._check_window_tensor(key, value, 5, frames_t, batch)
+        tasks = batch.get("task")
+        if tasks is None or len(tasks) != state.shape[0]:
+            raise ValueError("the training batch needs one 'task' string per sample")
+        chunking = cfg.model_config["chunking"]
+        geometry = contiguous_chunk_geometry(int(chunking["action_chunk"]), int(chunking["n_chunks"]))
+        starts = [offset for offset, _ in geometry]
+        grip = GripRange(float(cfg.grip_closed), float(cfg.grip_open))
+        windows: list[TrainingWindow] = []
+        for b in range(state.shape[0]):
+            views = [_frames_uint8_tchw(camera[b]) for camera in cameras]
+            sizes = [(int(v.shape[-2]), int(v.shape[-1])) for v in views]
+            # Tiles of the preprocessor are a fixed point of the fit rule and go side by side as
+            # they are; raw frames take the rule here.
+            stacks: list[np.ndarray | Tensor] = (
+                list(views)
+                if so101.is_fit_canvas(sizes)
+                else [v.permute(0, 2, 3, 1).contiguous().numpy() for v in views]
+            )
+            clip = so101.canvas_clip(stacks)
+            # `state_stack` checks the readings: finite, joints in degrees (`use_degrees=True`).
+            observed = so101.lerobot_to_model(
+                so101.state_stack({so101.STATE_KEY: state[b].detach().float().cpu().numpy()}), grip
+            )
+            commanded = so101.lerobot_to_model(
+                so101.state_stack({so101.STATE_KEY: action[b].detach().float().cpu().numpy()}), grip
+            )
+            actions_rel = np.concatenate(
+                [so101.abs_to_rel(commanded[off : off + ln], observed[off]) for off, ln in geometry], axis=0
+            )
+            windows.append(
+                TrainingWindow(
+                    frames=clip[0].permute(1, 0, 2, 3).to(torch.uint8).contiguous(),
+                    prompt=str(tasks[b]),
+                    actions_rel=actions_rel.astype(np.float32),
+                    proprio_abs=observed[starts].astype(np.float32),
+                    meta={"batch_index": b},
+                )
+            )
+        return windows
+
     def _training_windows(self, batch: dict[str, Any]) -> list[TrainingWindow]:
         """Build one praxis training window per sample of the batch (the praxis data recipe)."""
         cfg = self.config
-        if cfg.embodiment != "single_arm":
+        if cfg.embodiment not in ("single_arm", "so101"):
             raise NotImplementedError(
-                "fine-tuning is implemented for the single-arm rig; the praxis repository has no "
-                f"{cfg.embodiment} training recipe to follow yet"
+                "fine-tuning is implemented for the single-arm and so101 rigs; the praxis repository "
+                f"has no {cfg.embodiment} training recipe to follow yet"
             )
+        self._check_training_rate()
+        if cfg.embodiment == "so101":
+            return self._so101_training_windows(batch)
         frames_t = cfg.window_frames
         exterior_key, wrist_key = cfg.image_keys
         exterior, wrist = batch[exterior_key], batch[wrist_key]
@@ -1033,16 +1152,7 @@ class PraxisPolicy(PreTrainedPolicy):
                 raise ValueError(
                     f"{key}: rows must have {PRAXIS_ACTION_DIM} (DROID) or {PRAXIS_POSE_DIM} (pose8) values"
                 )
-            if value.ndim != ndim or value.shape[1] != frames_t:
-                raise ValueError(
-                    f"{key}: expected (batch, {frames_t}, ...) for a training window, got {tuple(value.shape)}. "
-                    "The dataset must deliver observation_delta_indices / action_delta_indices frames."
-                )
-            pad = batch.get(f"{key}_is_pad")
-            if pad is not None and bool(torch.as_tensor(pad).any()):
-                raise ValueError(
-                    f"{key}: a window crosses an episode end; sample with drop_n_last_frames={cfg.drop_n_last_frames}"
-                )
+            self._check_window_tensor(key, value, ndim, frames_t, batch)
         tasks = batch.get("task")
         if tasks is None or len(tasks) != exterior.shape[0]:
             raise ValueError("the training batch needs one 'task' string per sample")

@@ -200,6 +200,10 @@ class PraxisConfig(PreTrainedConfig):
     # Recompute every transformer block in the backward pass (the praxis recipe; it fits a full
     # fine-tune on 4 x 80 GB with FSDP).
     activation_checkpointing: bool = True
+    # Dataset frames per model tick in a training window: the dataset's fps divided by the model's
+    # control rate (15 Hz). 1 for a 15 fps dataset such as DROID, 2 for a dataset recorded at 30 fps.
+    # A training window takes every `window_stride`-th frame; `forward` refuses another rate.
+    window_stride: int = 1
     # The learning-rate schedule of the recipe: a linear warmup, then a cosine decay from
     # optimizer_lr to scheduler_decay_lr over scheduler_decay_steps.
     scheduler_warmup_steps: int = 50
@@ -242,6 +246,8 @@ class PraxisConfig(PreTrainedConfig):
                 raise ValueError(f"{name} must be >= 0, got {getattr(self, name)}")
         if self.action_guard <= 0.0 or self.video_timestep_shift <= 0.0:
             raise ValueError("action_guard and video_timestep_shift must be > 0")
+        if self.window_stride < 1:
+            raise ValueError(f"window_stride must be >= 1, got {self.window_stride}")
         if self.scheduler_warmup_steps < 0 or self.scheduler_decay_steps < 1 or self.scheduler_decay_lr < 0.0:
             raise ValueError(
                 "scheduler_warmup_steps >= 0, scheduler_decay_steps >= 1, scheduler_decay_lr >= 0"
@@ -401,6 +407,11 @@ class PraxisConfig(PreTrainedConfig):
         return sum(contiguous_chunk_geometry(action_chunk, n_chunks)[-1])
 
     @property
+    def control_hz(self) -> float:
+        """The control rate of the checkpoint: one frame and one command per tick (15 Hz)."""
+        return float((self.model_config or {}).get("chunking", {}).get("grid_hz", 15.0))
+
+    @property
     def drop_n_last_frames(self) -> int:
         """Frames at the end of an episode that start no training window: the window itself.
 
@@ -409,18 +420,19 @@ class PraxisConfig(PreTrainedConfig):
         frames starts at ``n - window_frames - 1`` and ends one frame before the last one; the
         episode-aware sampler draws the same starts with this many frames dropped. Episodes too
         short for the window and the recipe's margin are left out by
-        `examples/praxis/select_droid_episodes.py`.
+        `examples/praxis/select_droid_episodes.py`. With `window_stride` the window spans that many
+        dataset frames per tick, and ends one tick before the last frame.
         """
-        return self.window_frames
+        return self.window_frames * self.window_stride
 
     @property
     def observation_delta_indices(self) -> list[int]:
-        """The training window: `window_frames` consecutive frames from the sampled one."""
-        return list(range(self.window_frames))
+        """The training window: `window_frames` frames from the sampled one, `window_stride` apart."""
+        return [tick * self.window_stride for tick in range(self.window_frames)]
 
     @property
     def action_delta_indices(self) -> list[int]:
-        return list(range(self.window_frames))
+        return self.observation_delta_indices
 
     @property
     def reward_delta_indices(self) -> None:

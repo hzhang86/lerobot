@@ -485,9 +485,12 @@ Parity: on the tiny model, the LeRobot policy and the praxis `Session` with its 
 give bitwise equal joint targets through the saved pipelines, with one and with two cameras, and on
 raw frames without the pipelines (`tests/policies/praxis/test_praxis_so101.py`).
 
-Limits: no fine-tuning (`forward` is single-arm only); the praxis server's real-time chunking and
-the routed NVFP4 inference of `runwayml/praxis-1-so101-nvfp4` (an NVFP4 quantization-aware fine-tune
-of this checkpoint) are not ported.
+Fine-tuning: `lerobot-train` trains this rig in joint space (see "Fine-tune the SO-100 / SO-101
+checkpoint" under "Training").
+
+Limits: the praxis server's real-time chunking and the routed NVFP4 inference of
+`runwayml/praxis-1-so101-nvfp4` (an NVFP4 quantization-aware fine-tune of this checkpoint) are not
+ported.
 
 ## Training
 
@@ -495,8 +498,9 @@ of this checkpoint) are not ported.
 the joint flow-matching loss of the video and the actions, the text and proprio dropout, the MoE
 sequence-balance term and the routing-bias update after each optimizer step. Given the same window
 and random draws, `PraxisPolicy.forward` is bitwise equal to the praxis trainer's objective on the
-released checkpoint. A window is 93 consecutive frames (chunks of 21, 24, 24, 24) of both cameras
-with the observed and the commanded flange pose of every frame and the instruction; the policy
+released single-arm checkpoint. A window is 93 consecutive frames (chunks of 21, 24, 24, 24) of both
+cameras with the observed and the commanded flange pose of every frame and the instruction (on the
+so101 rig: its joints, see "Fine-tune the SO-100 / SO-101 checkpoint"); the policy
 declares it through `observation_delta_indices` / `action_delta_indices` (93 frames) and keeps the
 windows inside the episodes with `drop_n_last_frames` (93, so the sampler draws the recipe's window
 starts). The camera tiles follow the canvas rule of the checkpoint (`video.antialias`), as in the
@@ -606,6 +610,8 @@ python examples/praxis/merge_praxis_adapter.py --base runwayml/praxis-1-droid-le
     --adapter outputs/train/praxis_lora/checkpoints/last/pretrained_model --out outputs/praxis-1-droid-lora
 ```
 
+The merged checkpoint keeps the config of the fine-tune (what the run set with `--policy.*`).
+
 ### Differences from the praxis trainer
 
 The objective, the window recipe, the optimizer and the schedule are the praxis ones. The data
@@ -653,10 +659,82 @@ are the only modules besides the counter that `full_training_modules` accepts) a
 trunk stays frozen; the praxis recipe's head-only warm-up steps and head learning-rate scale are not
 ported.
 
+### Fine-tune the SO-100 / SO-101 checkpoint
+
+`forward` also trains the so101 rig, in joint space. A window is the same 93 ticks at 15 Hz, of one
+or two cameras, with the follower's six joints as `observation.state` and the commanded joints as
+`action`, in LeRobot's units (`use_degrees=True`: five joints in degrees, `gripper.pos` in 0..100),
+as `lerobot-record` writes them. The targets are the inverse of the decode at inference
+(`praxis_core/so101.py`): the joints in radians relative to the observed joints at the start of their
+chunk, the gripper as a closure in [0, 1], the observed joints at each chunk start as proprio, and the
+views on the fit-rule canvas. The normalization is the checkpoint's.
+
+The praxis repository publishes no joint-space trainer, so this path has no reference to be bitwise
+equal to, unlike the single-arm one. Two tests pin what defines it instead
+(`tests/policies/praxis/test_praxis_so101_training.py`): decoding the targets of a window as the
+session decodes a sampled chunk gives the recorded commands back, and for the same frames and joints
+the encoded inputs of a window (the context latents, the anchor, the proprio) are bitwise the inputs
+the session prepares at inference.
+
+- Rate: LeRobot records at 30 fps by default and the model runs at 15 Hz.
+  `--policy.window_stride=2` takes every second frame of the dataset (the window then spans 185
+  frames, and `drop_n_last_frames` is 186). `forward` refuses a dataset whose rate divided by the
+  stride is not 15 Hz.
+- Cameras: the rig reads `observation.images.exterior` and `observation.images.wrist`, or the first
+  alone; `--rename_map` gives the dataset's cameras these names. Any size: the fit rule makes the tiles.
+- Units: the five arm joints are degrees. The SO followers record degrees by default
+  (`use_degrees=True`); an OMX or a Koch follower records -100..100 units of its calibrated range
+  unless it runs with `--robot.use_degrees=true`. Such a dataset still trains, but the model then
+  reads and predicts every motion at the wrong scale. An OMX is calibrated over a full motor turn, so
+  one of its units is 1.8 degrees: `examples/praxis/joints_to_degrees.py` writes a copy of the dataset
+  in degrees, and the rollout then runs the follower with `--robot.use_degrees=true`.
+- Gripper: `--policy.grip_closed` and `--policy.grip_open` are the `gripper.pos` values at closure 1
+  and 0. The checkpoint's training took the 1st and the 99th percentile of each dataset; take them
+  over the commands (`action`) and the readings (`observation.state`) of yours together, and give
+  the rollout the same two values. A gripper that holds an object reads above the command that
+  closes it, and closure 1 has to decode to that command.
+- GPUs: a LoRA run fits on one 80 GB GPU (64 GB), or on four with `--parallelism.dp_shard=4` as in
+  "LoRA" above. Two do not fit: while the frozen weights are sharded, each GPU holds the whole model
+  and its half (81 GB).
+
+A LoRA fine-tune on one GPU, with the learning rate of the praxis LoRA recipe (the adapters start at
+zero and need larger steps than full weights):
+
+```bash
+lerobot-train --dataset.repo_id=${HF_USER}/my_so101_dataset \
+    --rename_map='{"observation.images.front": "observation.images.exterior"}' \
+    --policy.path=outputs/praxis-1-so101 --policy.device=cuda --policy.push_to_hub=false \
+    --policy.window_stride=2 --policy.grip_closed=<closed> --policy.grip_open=<open> \
+    --policy.optimizer_lr=1e-4 --policy.optimizer_weight_decay=0 \
+    --policy.scheduler_warmup_steps=40 --policy.scheduler_decay_steps=800 --policy.scheduler_decay_lr=1e-5 \
+    --accelerator.gradient_accumulation.steps=2 --peft.r=16 --peft.lora_alpha=32 \
+    --batch_size=1 --steps=800 --save_freq=400 --output_dir=outputs/train/praxis_so101_lora
+```
+
+Measured with this command on one H100, on an OMX dataset of 100 episodes at 30 fps with two
+640 x 480 cameras, converted to degrees (90 of the episodes for training): 5.5 M trainable parameters
+(the rank-16 adapters of the action expert), 64 GB of GPU memory and 2.1 s per step, so 28 minutes
+for the 800 steps (400 optimizer updates). The action loss fell from 0.17 over the first 50 steps to
+0.05 over the last 50. The video loss stays where it starts (0.22): the adapters are in the action
+expert only. On the 10 held-out episodes, with each chunk predicted from the observation at its first
+tick, the mean error of the arm's joint targets over a chunk went from 13.1 degrees for the released
+checkpoint, which has not seen this arm (holding the pose of the chunk start gives 13.0), to 8.3
+degrees.
+
+To run the fine-tune on the arm, fold the adapter into the weights (`merge_praxis_adapter.py`, in
+"LoRA" above). The merged checkpoint keeps the gripper values of the fine-tune, and
+`lerobot-rollout` takes it as in "SO-100 / SO-101" above, with the `--rename_map` of the training
+run if the cameras of the robot have other names than the rig's.
+
+The checkpoint has seen SO-100 and SO-101 arms only. Another follower with the same six joints, in
+degrees, trains through the same path, starting from the joint head of a different arm, as the OMX
+of this run does.
+
 ## Known limits
 
 - Three rigs: the single-arm DROID checkpoint (`embodiment: single_arm`), the bimanual YAM one
-  (`bimanual`) and the SO-100 / SO-101 one (`so101`). Fine-tuning and the simulation are single-arm.
+  (`bimanual`) and the SO-100 / SO-101 one (`so101`). Fine-tuning covers the single-arm and the
+  so101 rigs; the simulation is single-arm.
 - The DROID and YAM checkpoints output Cartesian pose targets for an arm with an impedance
   controller; LeRobot's robot classes do not include a Franka, so real-robot use goes through a
   client that executes Cartesian targets. The SO-101 checkpoint outputs the joint targets of

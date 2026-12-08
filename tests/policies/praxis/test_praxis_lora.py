@@ -118,6 +118,46 @@ def test_merge_keeps_the_device_of_the_base_config(tmp_path: Path) -> None:
     assert json.loads((out / "config.json").read_text())["device"] == "cuda"
 
 
+def test_merge_keeps_the_config_of_the_fine_tune(tmp_path: Path) -> None:
+    """A `lerobot-train` checkpoint holds the fine-tune's config next to the adapter. The merged
+    checkpoint keeps what the run set for its robot (the so101 gripper readings: with the base's, the
+    merged policy would command another gripper), as a plain checkpoint on the base's device."""
+    import json
+
+    from .tiny_model import make_tiny_so101_policy
+
+    merge_adapter = load_example("merge_praxis_adapter").merge_adapter
+    policy = make_tiny_so101_policy(seed=4)
+    base_dir = tmp_path / "base"
+    policy.save_pretrained(base_dir)
+    adapter_dir = tmp_path / "adapter"
+    _wrap(policy, tmp_path).save_pretrained(adapter_dir)
+    tuned = {
+        **json.loads((base_dir / "config.json").read_text()),
+        "grip_closed": 46.5,
+        "grip_open": 64.1,
+        "window_stride": 2,
+        "use_peft": True,
+        "pretrained_path": str(base_dir),
+    }
+    (adapter_dir / "config.json").write_text(json.dumps(tuned))
+
+    out = merge_adapter(base_dir, adapter_dir, tmp_path / "merged")
+    saved = json.loads((out / "config.json").read_text())
+    assert (saved["grip_closed"], saved["grip_open"], saved["window_stride"]) == (46.5, 64.1, 2)
+    assert saved["use_peft"] is False and saved["pretrained_path"] is None
+    assert saved["device"] == json.loads((base_dir / "config.json").read_text())["device"]
+    merged = PraxisPolicy.from_pretrained(out, strict=True, load_frozen_parts=False)
+    assert (merged.config.grip_closed, merged.config.grip_open) == (46.5, 64.1)
+
+    # An adapter of another checkpoint is refused.
+    other = json.loads((adapter_dir / "config.json").read_text())
+    other["model_config"]["chunking"]["n_chunks"] += 1
+    (adapter_dir / "config.json").write_text(json.dumps(other))
+    with pytest.raises(ValueError, match="another checkpoint"):
+        merge_adapter(base_dir, adapter_dir, tmp_path / "merged_other")
+
+
 def test_adapter_fine_tune_keeps_the_router_biases_and_saves_the_counter(tmp_path) -> None:
     """Under PEFT the MoE routing biases of the base stay fixed (an adapter checkpoint could not carry them)
     and the training counter is part of the adapter (`modules_to_save`)."""

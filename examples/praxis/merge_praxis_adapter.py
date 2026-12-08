@@ -14,8 +14,8 @@
 
 """Merge a LoRA adapter trained with ``lerobot-train --peft.*`` into a full praxis checkpoint.
 
-The result is a LeRobot policy directory (the config, the sharded weights with the adapters
-folded into the base weights, the processors) that ``PraxisPolicy.from_pretrained``,
+The result is a LeRobot policy directory (the config of the fine-tune, the sharded weights with the
+adapters folded into the base weights, the processors) that ``PraxisPolicy.from_pretrained``,
 ``lerobot-eval`` and the praxis sim load like any other checkpoint, as ``merged_state_dict`` of
 the praxis repository does for its own LoRA saves.
 
@@ -84,6 +84,16 @@ def merge_adapter(base: str | Path, adapter: str | Path, out: str | Path, device
     merged = peft_model.merge_and_unload()
     if not isinstance(merged, PraxisPolicy):
         raise TypeError(f"merge_and_unload returned {type(merged).__name__}, expected PraxisPolicy")
+    # A checkpoint of `lerobot-train` holds the config of the fine-tune: what the run set for its
+    # robot (the so101 gripper readings, the camera keys) belongs to the merged checkpoint, which
+    # then behaves as the adapter on its base does. A bare PEFT save has none: the base config stays.
+    if (_local_dir(adapter) / "config.json").is_file():
+        tuned = PreTrainedConfig.from_pretrained(_local_dir(adapter))
+        if not isinstance(tuned, PraxisConfig):
+            raise TypeError(f"{adapter} holds a {type(tuned).__name__}, expected a PraxisConfig")
+        if tuned.model_config != config.model_config:
+            raise ValueError(f"the adapter {adapter} was trained on another checkpoint than {base}")
+        merged.config = tuned
     merged.config.pretrained_path = None
     merged.config.use_peft = False
     if stored_device:

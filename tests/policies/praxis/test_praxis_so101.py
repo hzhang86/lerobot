@@ -301,13 +301,6 @@ def test_so101_chunk_api_and_prediction_split() -> None:
     assert [tuple(frames[k].shape[-2:]) for k in SO101_CAMERA_KEYS] == [(224, 416), (224, 288)]
 
 
-def test_so101_training_is_refused_with_a_message() -> None:
-    policy = make_tiny_so101_policy(seed=6)
-    batch = {OBS_STATE: torch.zeros(1, 93, 6), ACTION: torch.zeros(1, 93, 6), "task": ["x"]}
-    with pytest.raises(NotImplementedError, match="no so101 training recipe"):
-        policy.train().forward(batch)
-
-
 def test_so101_targets_start_at_the_rest_pose_units() -> None:
     """The targets are absolute joints in degrees and a gripper.pos between the calibrated readings."""
     policy = make_tiny_so101_policy(seed=7, n_views=1, grip_closed=2.0, grip_open=40.0)
